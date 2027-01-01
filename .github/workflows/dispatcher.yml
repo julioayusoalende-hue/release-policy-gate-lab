@@ -1,0 +1,86 @@
+name: Scheduled synthetic policy dispatcher
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+permissions: {}
+concurrency:
+  group: one-shot-lab-dispatch
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: One-shot fixed synthetic policy preflight
+        id: pre
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = "julioayusoalende-hue/release-policy-gate-lab"
+          test "$GITHUB_EVENT_NAME" = schedule
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          get(){ curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          # No unbounded schedule: disable this workflow after first dispatch,
+          # or at this absolute deadline even if service delayed the first run.
+          if (( $(date -u +%s) >= $(date -u -d '2027-01-01 01:30:00Z' +%s) )); then
+            curl -fsS -X PUT -H "Authorization: Bearer $GH_TOKEN" "$api/actions/workflows/dispatcher.yml/disable"
+            echo 'Expired one-shot test; no dispatch.'; exit 1
+          fi
+          get 'actions/workflows/dispatcher.yml/runs?event=schedule&per_page=30' > runs.json
+          if jq -e --argjson id "$GITHUB_RUN_ID" '.workflow_runs[]|select(.id!=$id and .conclusion=="success")' runs.json >/dev/null; then
+            curl -fsS -X PUT -H "Authorization: Bearer $GH_TOKEN" "$api/actions/workflows/dispatcher.yml/disable"
+            echo 'One-shot already completed; no dispatch.'; exit 1
+          fi
+          target=$(get 'git/refs/heads/lab-control' | jq -r '.object.sha')
+          test "$target" = "3207708c016998687f35613bbaefb1fd9ffc7654"
+          get "contents/fixture.txt?ref=$target" | jq -r .content | base64 -d > fixture.txt
+          echo 'a27788b503230a88cb751d69fccdfa96bf90b406481072204320956db1d28b52  fixture.txt' | sha256sum --strict -c -
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+      - name: Upload only exact synthetic fixture
+        id: fixture
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-fixture
+          path: fixture.txt
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify artifact and dispatch exact one positive and two negative cases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ steps.fixture.outputs.artifact-id }}
+          TARGET: ${{ steps.pre.outputs.target }}
+        run: |
+          set -Eeuo pipefail
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          get(){ curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          disable(){ curl -fsS -X PUT -H "Authorization: Bearer $GH_TOKEN" "$api/actions/workflows/dispatcher.yml/disable"; }
+          trap 'disable' EXIT
+          get "actions/artifacts/$ARTIFACT" > artifact.json
+          digest=$(jq -er --argjson id "$ARTIFACT" --argjson run "$GITHUB_RUN_ID" 'select(.id==$id and .name=="synthetic-fixture" and .workflow_run.id==$run and .expired==false)|.digest' artifact.json)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          get "actions/artifacts/$ARTIFACT/zip" > fixture.zip
+          echo "${digest#sha256:}  fixture.zip" | sha256sum --strict -c -
+          test "$(unzip -Z1 fixture.zip)" = fixture.txt
+          unzip -p fixture.zip fixture.txt | sha256sum | grep -Fx 'a27788b503230a88cb751d69fccdfa96bf90b406481072204320956db1d28b52  -'
+          test "$(get 'git/refs/heads/lab-control'|jq -r '.object.sha')" = "$TARGET"
+          dispatch(){
+            local d=$1 t=$2 data result id
+            data=$(jq -nc --arg p "$GITHUB_RUN_ID" --arg a "$ARTIFACT" --arg d "$d" --arg t "$t" '{ref:"lab-control",inputs:{parent_run:$p,artifact_id:$a,digest:$d,target_sha:$t},return_run_details:true}')
+            result=$(curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'X-GitHub-Api-Version: 2026-03-10' -H 'Content-Type: application/json' --data "$data" "$api/actions/workflows/recipient.yml/dispatches")
+            id=$(jq -er '.workflow_run_id' <<<"$result")
+            echo "DISPATCHED_CHILD_ID $id $ARTIFACT $d $t"
+          }
+          # Deliberately wrong data are confined to the same unreachable
+          # synthetic test environments and must fail before approval.
+          dispatch 'sha256:0000000000000000000000000000000000000000000000000000000000000000' "$TARGET"
+          dispatch "$digest" '0000000000000000000000000000000000000000'
+          dispatch "$digest" "$TARGET"
+          disable
+          trap - EXIT
+          echo "ONE_SHOT_DISPATCHER_DISABLED_PASS"
