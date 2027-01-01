@@ -1,13 +1,13 @@
 name: Scheduled synthetic policy dispatcher
 on:
-  schedule:
-    - cron: '*/5 * * * *'
+  workflow_dispatch: # Inert after bounded expiry; no schedule.
 permissions: {}
 concurrency:
   group: one-shot-lab-dispatch
   cancel-in-progress: false
 jobs:
   dispatch:
+    if: ${{ false }} # Expired laboratory; never run.
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
