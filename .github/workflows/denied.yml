@@ -1,0 +1,11 @@
+name: Wrong branch environment denial
+on:
+  push:
+    branches: [lab-denied]
+permissions: {}
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    environment: lab-sign
+    steps:
+      - run: echo 'UNEXPECTED_WRONG_BRANCH_STEP'

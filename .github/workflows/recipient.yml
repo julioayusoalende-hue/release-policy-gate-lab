@@ -1,0 +1,80 @@
+name: Synthetic recipient authorization
+on:
+  workflow_dispatch:
+    inputs:
+      parent_run:
+        required: true
+        type: string
+      artifact_id:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+      target_sha:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require actual bot initiation and immutable scheduled provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARENT: ${{ inputs.parent_run }}
+          ARTIFACT: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          TARGET: ${{ inputs.target_sha }}
+          TRIGGERING: ${{ github.triggering_actor }}
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = "julioayusoalende-hue/release-policy-gate-lab"
+          test "$GITHUB_REF" = refs/heads/lab-control
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_ACTOR" = 'github-actions[bot]'
+          test "$TRIGGERING" = 'github-actions[bot]'
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ $PARENT =~ ^[0-9]+$ && $ARTIFACT =~ ^[0-9]+$ && $DIGEST =~ ^sha256:[0-9a-f]{64}$ && $TARGET =~ ^[0-9a-f]{40}$ ]]
+          test "$TARGET" = "$GITHUB_SHA"
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          get(){ curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "$api/$1"; }
+          get "actions/runs/$GITHUB_RUN_ID" > child.json
+          jq -e --arg sha "$TARGET" '.head_sha==$sha and .head_branch=="lab-control" and .event=="workflow_dispatch" and .actor.login=="github-actions[bot]" and .actor.type=="Bot" and .triggering_actor.login=="github-actions[bot]"' child.json
+          for i in {1..30}; do
+            get "actions/runs/$PARENT" > parent.json
+            if jq -e '.status=="completed"' parent.json >/dev/null; then break; fi
+            sleep 4
+          done
+          main=$(get "git/refs/heads/main"|jq -r '.object.sha')
+          jq -e --arg main "$main" '.event=="schedule" and .head_branch=="main" and .head_sha==$main and .path==".github/workflows/dispatcher.yml" and .conclusion=="success" and .status=="completed"' parent.json
+          get "actions/runs/$PARENT/jobs" > jobs.json
+          job=$(jq -er '.jobs[]|select(.name=="dispatch" and .conclusion=="success")|.id' jobs.json)
+          get "actions/jobs/$job/logs" > parent.log
+          grep -F "DISPATCHED_CHILD_ID $GITHUB_RUN_ID $ARTIFACT $DIGEST $TARGET" parent.log
+          get "actions/artifacts/$ARTIFACT" > artifact.json
+          jq -e --argjson p "$PARENT" --arg digest "$DIGEST" '.name=="synthetic-fixture" and .expired==false and .digest==$digest and .workflow_run.id==$p' artifact.json
+          get "actions/artifacts/$ARTIFACT/zip" > fixture.zip
+          echo "${DIGEST#sha256:}  fixture.zip" | sha256sum --strict -c -
+          test "$(unzip -Z1 fixture.zip)" = fixture.txt
+          unzip -p fixture.zip fixture.txt | sha256sum | grep -Fx 'a27788b503230a88cb751d69fccdfa96bf90b406481072204320956db1d28b52  -'
+          echo "POLICY_RECEIVER_EXACT_BOT_PROVENANCE_PASS"
+          { echo '### Synthetic fixture review'; echo "Parent run: $PARENT"; echo "Artifact: $ARTIFACT ($DIGEST)"; echo "Exact control commit: $TARGET"; echo 'No signing material or production destination.'; } >> "$GITHUB_STEP_SUMMARY"
+  sign:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: lab-sign
+    steps:
+      - run: echo 'NO_SECRET_SIGN_APPROVAL_PASS'
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment: lab-publish
+    steps:
+      - run: echo 'NO_SECRET_PUBLISH_APPROVAL_PASS'
